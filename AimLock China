@@ -1,0 +1,231 @@
+#include <ntddk.h>
+#include <intrin.h>
+
+#define ENGINE_PRECISION       1e-7f
+#define MASSIVE_STEP_COUNT     500
+#define ADAPTIVE_THRESHOLD     100.0f
+#define VELOCITY_TERMINATOR    0.001f
+#define MAX_VELOCITY           6000.0f
+#define INPUT_ACCEL_BOOST      2.5f
+#define INPUT_SPEED_BOOST      1.8f
+#define INPUT_THRESHOLD        0.01f
+#define DRAG_COEFFICIENT       0.025f
+#define MASS_CENTER_WEIGHT     0.85f
+#define SUPER_SENSITIVITY      1.5f
+#define JITTER_REDUCTION       0.005f
+#define SUB_STEP_VIRTUAL       4 
+
+typedef struct _CORE_SHARED_DATA {
+    volatile long lock;
+    float x, y;
+    float target_x, target_y;
+    float vx, vy;
+    float ax, ay;
+    float current_k;
+    float current_c;
+    float dt;
+
+    float input_dx;
+    float input_dy;
+
+    struct {
+        float pull_resistance;
+        float drag_offset;
+        BOOLEAN is_active;
+    } adaptive_params;
+
+    // [NEW] ADVANCED DATA STRUCTURE - ENGINE GAME BUFF
+    struct {
+        float drag_force_x;
+        float drag_force_y;
+        float center_offset_x;
+        float center_offset_y;
+        float booster_multiplier;
+        float prediction_depth;
+        float high_freq_buffer[8];
+    } vip_extension;
+} CORE_SHARED_DATA, *PCORE_SHARED_DATA;
+
+FORCEINLINE void SpinLock(volatile long* target) {
+    while (InterlockedExchange(target, 1) == 1) {
+        _mm_pause();
+    }
+}
+
+FORCEINLINE void SpinUnlock(volatile long* target) {
+    InterlockedExchange(target, 0);
+}
+
+FORCEINLINE float kernel_fast_inv_sqrt(float x) {
+    long i;
+    float x2, y;
+    x2 = x * 0.5f;
+    y = x;
+    i = *(long*)&y;
+    i = 0x5f3759df - (i >> 1);
+    y = *(float*)&i;
+    y = y * (1.5f - (x2 * y * y));
+    return y;
+}
+
+void MotionCore_CalculateDragAndCenter(PCORE_SHARED_DATA data) {
+   
+    float speed_sq = data->vx * data->vx + data->vy * data->vy;
+    float speed = 1.0f / kernel_fast_inv_sqrt(speed_sq + 0.000001f);
+
+    data->vip_extension.drag_force_x = -DRAG_COEFFICIENT * speed * data->vx;
+    data->vip_extension.drag_force_y = -DRAG_COEFFICIENT * speed * data->vy;
+
+    float target_dist_x = data->target_x - data->x;
+    float target_dist_y = data->target_y - data->y;
+    
+    data->vip_extension.center_offset_x = target_dist_x * (1.0f - MASS_CENTER_WEIGHT);
+    data->vip_extension.center_offset_y = target_dist_y * (1.0f - MASS_CENTER_WEIGHT);
+}
+
+void MotionCore_ApplyVipBooster(PCORE_SHARED_DATA data) {
+    float input_intensity = data->input_dx * data->input_dx + data->input_dy * data->input_dy;
+    
+    if (input_intensity > INPUT_THRESHOLD) {
+        data->vip_extension.booster_multiplier = SUPER_SENSITIVITY * (1.0f + input_intensity);
+    } else {
+        data->vip_extension.booster_multiplier = 1.0f;
+    }
+}
+
+void MotionCore_AdaptiveProcess(PCORE_SHARED_DATA data) {
+    SpinLock(&data->lock);
+
+    float dx = data->target_x - data->x;
+    float dy = data->target_y - data->y;
+    float distance = 1.0f / kernel_fast_inv_sqrt(dx * dx + dy * dy + 0.0001f);
+
+    float input_mag = data->input_dx * data->input_dx + data->input_dy * data->input_dy;
+
+    float boost = 1.0f;
+
+    if (input_mag > INPUT_THRESHOLD) {
+        boost += input_mag * INPUT_ACCEL_BOOST;
+        data->adaptive_params.is_active = TRUE;
+    } else {
+        data->adaptive_params.is_active = FALSE;
+    }
+
+    if (distance > ADAPTIVE_THRESHOLD) {
+        data->current_k = 25.0f * boost;
+    } else {
+        data->current_k = 18.0f * boost;
+    }
+
+    float critical_damping = 2.0f * (1.0f / kernel_fast_inv_sqrt(data->current_k + 0.0001f));
+
+    data->current_c = critical_damping * (data->adaptive_params.is_active ? 0.08f : 0.15f);
+
+    data->adaptive_params.pull_resistance = boost;
+
+    SpinUnlock(&data->lock);
+}
+
+void MotionCore_PhysicsIntegrator(PCORE_SHARED_DATA data) {
+    SpinLock(&data->lock);
+
+    // [INTEGRATED NEW LOGIC]
+    MotionCore_CalculateDragAndCenter(data);
+    MotionCore_ApplyVipBooster(data);
+
+    float ex = (data->target_x + data->vip_extension.center_offset_x) - data->x;
+    float ey = (data->target_y + data->vip_extension.center_offset_y) - data->y;
+
+    float fx = data->current_k * ex;
+    float fy = data->current_k * ey;
+
+    float dx = -data->current_c * data->vx;
+    float dy = -data->current_c * data->vy;
+
+    float input_fx = data->input_dx * data->current_k * INPUT_ACCEL_BOOST;
+    float input_fy = data->input_dy * data->current_k * INPUT_ACCEL_BOOST;
+
+    data->ax = (fx + dx + input_fx + data->vip_extension.drag_force_x) * data->adaptive_params.pull_resistance * data->vip_extension.booster_multiplier;
+    data->ay = (fy + dy + input_fy + data->vip_extension.drag_force_y) * data->adaptive_params.pull_resistance * data->vip_extension.booster_multiplier;
+
+    data->vx += data->ax * data->dt;
+    data->vy += data->ay * data->dt;
+
+    float vel_sq = data->vx * data->vx + data->vy * data->vy;
+
+    if (vel_sq > 0.000001f) {
+        float inv_vel = kernel_fast_inv_sqrt(vel_sq);
+        float vel_mag = 1.0f / inv_vel;
+
+        float velocity_limit = MAX_VELOCITY;
+
+        if (data->adaptive_params.is_active) {
+            velocity_limit *= INPUT_SPEED_BOOST;
+        }
+
+        if (vel_mag > velocity_limit) {
+            data->vx *= (velocity_limit * inv_vel);
+            data->vy *= (velocity_limit * inv_vel);
+        }
+    }
+
+    if (!data->adaptive_params.is_active) {
+        float dx_abs = ex < 0 ? -ex : ex;
+        float dy_abs = ey < 0 ? -ey : ey;
+
+        if (dx_abs < 5.0f && dy_abs < 5.0f) {
+            data->vx *= 0.7f;
+            data->vy *= 0.7f;
+        }
+    }
+
+    data->x += data->vx * data->dt;
+    data->y += data->vy * data->dt;
+
+    SpinUnlock(&data->lock);
+}
+
+NTSTATUS ExecuteDualCoreMotion(PCORE_SHARED_DATA data, float tx, float ty, float in_dx, float in_dy) {
+    if (!data) return STATUS_INVALID_PARAMETER;
+
+    data->target_x = tx;
+    data->target_y = ty;
+    data->input_dx = in_dx;
+    data->input_dy = in_dy;
+
+    for (int step = 0; step < MASSIVE_STEP_COUNT; step++) {
+   
+        for (int sub = 0; sub < SUB_STEP_VIRTUAL; sub++) {
+            MotionCore_AdaptiveProcess(data);
+            MotionCore_PhysicsIntegrator(data);
+        }
+
+        float dx = data->target_x - data->x;
+        float dy = data->target_y - data->y;
+
+        float abs_vx = data->vx < 0 ? -data->vx : data->vx;
+        float abs_vy = data->vy < 0 ? -data->vy : data->vy;
+        float abs_dx = dx < 0 ? -dx : dx;
+        float abs_dy = dy < 0 ? -dy : dy;
+
+        if (abs_vx < VELOCITY_TERMINATOR &&
+            abs_vy < VELOCITY_TERMINATOR &&
+            abs_dx < ENGINE_PRECISION &&
+            abs_dy < ENGINE_PRECISION) {
+            break;
+        }
+    }
+
+    return STATUS_SUCCESS;
+}
+
+void InitializeSystem(PCORE_SHARED_DATA data) {
+    RtlZeroMemory(data, sizeof(CORE_SHARED_DATA));
+    data->dt = 0.001f;
+    data->current_k = 20.0f;
+    data->current_c = 0.5f;
+    data->lock = 0;
+  
+    data->vip_extension.booster_multiplier = 1.0f;
+    data->vip_extension.prediction_depth = 2.0f;
+}
